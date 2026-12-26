@@ -1,0 +1,22 @@
+Package: monoplotr
+Title: Georeference Points from Oblique Photographs onto a Digital Elevation Model
+Version: 0.0.0.9000
+Authors@R:
+    person("Jose Francisco", "Mas", , "jfmas@ciga.unam.mx", role = c("aut", "cre"))
+Description: Relates pixel coordinates in an oblique terrestrial or drone
+    photograph to real-world coordinates by combining a pinhole camera
+    model, space resection against ground control points, and
+    ray-tracing against a digital elevation model (monoplotting). Given
+    a known camera position and focal length, and an unknown camera
+    orientation, the package estimates orientation from ground control
+    points and projects arbitrary image pixels onto the terrain surface.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+RoxygenNote: 8.0.0
+Imports: 
+    minpack.lm,
+    terra
+Suggests: 
+    testthat (>= 3.0.0)
+Config/testthat/edition: 3
