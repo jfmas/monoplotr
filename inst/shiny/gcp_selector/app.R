@@ -13,6 +13,13 @@
 
 library(shiny)
 
+# RMSE above this (pixels) is treated as a sign of a poorly conditioned
+# resection (e.g. GCPs clustered/collinear, a wrong click, or -- per the
+# GPS/DEM sensitivity analysis -- a camera position or DEM elevation that's
+# off by more than the pixel scale can absorb). It is not a hard limit, just
+# a prompt to double-check the GCPs rather than trust the fit silently.
+RMSE_WARN_PX <- 3
+
 ui <- fluidPage(
   titlePanel("monoplotr - selector de puntos de control (GCP)"),
   sidebarLayout(
@@ -136,6 +143,10 @@ server <- function(input, output, session) {
         showNotification("Se necesitan al menos 3 GCP para estimar la pose antes de ubicar puntos.", type = "warning")
         return(invisible())
       }
+      if (fr$rmse > RMSE_WARN_PX) {
+        showNotification(sprintf("RMSE de reproyeccion alto (%.1f px): el punto ubicado puede no ser confiable.", fr$rmse),
+                          type = "warning")
+      }
       req(input$dem)
       k <- intrinsics()
       pt <- monoplotr::ray_dem_intersect(px, py, cam_pos(), fr$R, k$fx, k$fy,
@@ -190,12 +201,18 @@ server <- function(input, output, session) {
     cp <- cam_pos_safe()
     if (nrow(g) < 3 || is.null(cp) || is.null(input$photo)) return(NULL)
     k <- intrinsics()
-    tryCatch(
+    res <- tryCatch(
       monoplotr::resect_camera(as.matrix(g[, c("wx", "wy", "wz")]),
                                 as.matrix(g[, c("px", "py")]),
                                 cp, k$fx, k$fy, k$cx, k$cy),
       error = function(e) NULL
     )
+    # extremely degenerate GCPs (e.g. collinear, or from a bad CSV) can make
+    # nls.lm converge to a non-finite RMSE without throwing an R error;
+    # treat that the same as "did not converge" rather than letting NaN
+    # leak into comparisons like `fr$rmse > RMSE_WARN_PX` downstream
+    if (!is.null(res) && !is.finite(res$rmse)) return(NULL)
+    res
   })
 
   viewshed_r <- reactive({
@@ -259,8 +276,15 @@ server <- function(input, output, session) {
     } else {
       g$resid_px <- rep(NA_real_, nrow(g))
     }
+    # flag individual GCPs whose residual alone is already high, so the user
+    # knows which point(s) to re-check or remove first -- a flat threshold
+    # (not scaled to the overall RMSE) so that a uniformly bad fit still
+    # highlights every point, instead of hiding the problem behind its own
+    # average
     DT::datatable(g, selection = "multiple", rownames = FALSE) |>
-      DT::formatRound(columns = c("px", "py", "wx", "wy", "wz", "resid_px"), digits = 2)
+      DT::formatRound(columns = c("px", "py", "wx", "wy", "wz", "resid_px"), digits = 2) |>
+      DT::formatStyle("resid_px",
+                       backgroundColor = DT::styleInterval(RMSE_WARN_PX, c("white", "#f8d7da")))
   })
 
   output$fit_status <- renderText({
@@ -273,7 +297,10 @@ server <- function(input, output, session) {
     } else {
       lp <- located_point()
       loc_txt <- if (is.null(lp)) "" else sprintf("\nUltimo punto ubicado: X=%.2f Y=%.2f Z=%.2f", lp[1], lp[2], lp[3])
-      sprintf("GCPs: %d   RMSE de reproyeccion: %.2f px%s", n, fr$rmse, loc_txt)
+      warn_txt <- if (fr$rmse > RMSE_WARN_PX) {
+        "\n⚠ RMSE alto: la pose puede estar mal condicionada. Revisa los GCPs resaltados en rojo (puntos agrupados, colineales, o mal ubicados), o agrega mas puntos repartidos en profundidad."
+      } else ""
+      sprintf("GCPs: %d   RMSE de reproyeccion: %.2f px%s%s", n, fr$rmse, loc_txt, warn_txt)
     }
   })
 }
