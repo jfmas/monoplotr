@@ -2,7 +2,7 @@ Package: monoplotr
 Title: Georeference Points from Oblique Photographs onto a Digital Elevation Model
 Version: 0.0.0.9000
 Authors@R:
-    person("Jose Francisco", "Mas", , "jfmas@ciga.unam.mx", role = c("aut", "cre"))
+    person("Jean Francois", "Mas", , "jfmas@ciga.unam.mx", role = c("aut", "cre"))
 Description: Relates pixel coordinates in an oblique terrestrial or drone
     photograph to real-world coordinates by combining a pinhole camera
     model, space resection against ground control points, and
