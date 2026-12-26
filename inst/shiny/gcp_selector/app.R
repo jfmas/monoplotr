@@ -1,0 +1,281 @@
+# Shiny app: interactive GCP (ground control point) picking for monoplotr.
+#
+# Left panel: the oblique photograph (click to mark a pixel).
+# Right panel: the DEM (click to mark the matching world point; elevation is
+# sampled from the DEM automatically).
+# A pending pixel + a pending world point are combined into one GCP row.
+# The camera orientation is re-fitted (resect_camera()) every time the GCP
+# table changes, so RMSE / per-point residuals update live -- add or remove
+# points and watch the fit improve or degrade, the same "master/slave" style
+# workflow used for classic geometric image correction.
+#
+# Run with monoplotr::run_gcp_app().
+
+library(shiny)
+
+ui <- fluidPage(
+  titlePanel("monoplotr - selector de puntos de control (GCP)"),
+  sidebarLayout(
+    sidebarPanel(
+      width = 3,
+      fileInput("photo", "Foto oblicua", accept = c(".jpg", ".jpeg", ".png", ".tif", ".tiff")),
+      fileInput("dem", "DEM (raster georreferenciado)", accept = c(".tif", ".tiff", ".asc")),
+      tags$hr(),
+      tags$b("Posicion de la camara (conocida)"),
+      numericInput("cam_x", "X", value = NA),
+      numericInput("cam_y", "Y", value = NA),
+      numericInput("cam_z", "Z (altura absoluta)", value = NA),
+      numericInput("eye_height", "Altura de ojo/tripode sobre el DEM (m)", value = 1.5, step = 0.1),
+      actionButton("use_dem_z", "Calcular Z desde el DEM + altura", width = "100%"),
+      tags$hr(),
+      tags$b("Intrinsecos de camara (lente ya calibrado, sin distorsion)"),
+      numericInput("focal_mm", "Focal (mm)", value = 35),
+      numericInput("sensor_w_mm", "Ancho de sensor (mm)", value = 23.5),
+      numericInput("sensor_h_mm", "Alto de sensor (mm)", value = 15.6),
+      tags$hr(),
+      checkboxInput("show_viewshed", "Sombrear zonas no visibles desde la camara (viewshed)", value = FALSE),
+      radioButtons("click_mode", "Modo de clic en la foto",
+                   choices = c("Agregar GCP" = "gcp", "Ubicar un punto nuevo" = "locate")),
+      tags$hr(),
+      downloadButton("download_gcps", "Descargar GCPs (CSV)", width = "100%"),
+      tags$br(), tags$br(),
+      fileInput("upload_gcps", "Cargar GCPs (CSV)", accept = ".csv")
+    ),
+    mainPanel(
+      width = 9,
+      fluidRow(
+        column(6, h4("Foto"), plotOutput("photo_plot", click = "photo_click", height = "450px"),
+               verbatimTextOutput("pixel_pend")),
+        column(6, h4("DEM"), plotOutput("dem_plot", click = "dem_click", height = "450px"),
+               verbatimTextOutput("world_pend"))
+      ),
+      fluidRow(
+        column(12,
+               actionButton("add_gcp", "Agregar par GCP pendiente"),
+               actionButton("remove_gcp", "Eliminar fila(s) seleccionada(s)"),
+               tags$hr(),
+               DT::DTOutput("gcp_table"),
+               tags$hr(),
+               verbatimTextOutput("fit_status")
+        )
+      )
+    )
+  )
+)
+
+server <- function(input, output, session) {
+
+  photo_r <- reactive({
+    req(input$photo)
+    terra::rast(input$photo$datapath)
+  })
+  img_w <- reactive(terra::ncol(photo_r()))
+  img_h <- reactive(terra::nrow(photo_r()))
+
+  dem_r <- reactive({
+    req(input$dem)
+    terra::rast(input$dem$datapath)
+  })
+
+  cam_pos <- reactive({
+    req(is.finite(input$cam_x), is.finite(input$cam_y), is.finite(input$cam_z))
+    c(input$cam_x, input$cam_y, input$cam_z)
+  })
+
+  # Like cam_pos(), but returns NULL instead of aborting the caller when the
+  # camera position isn't set yet -- req()'s silent-stop would otherwise
+  # propagate and blank out any renderPlot/render that merely calls cam_pos()
+  # to decide whether to draw an optional marker.
+  cam_pos_safe <- reactive({
+    if (isTRUE(is.finite(input$cam_x)) && isTRUE(is.finite(input$cam_y)) &&
+        isTRUE(is.finite(input$cam_z))) {
+      c(input$cam_x, input$cam_y, input$cam_z)
+    } else {
+      NULL
+    }
+  })
+
+  observeEvent(input$use_dem_z, {
+    req(input$dem, is.finite(input$cam_x), is.finite(input$cam_y))
+    ground_z <- as.numeric(terra::extract(dem_r(), matrix(c(input$cam_x, input$cam_y), 1))[, 1])
+    if (is.na(ground_z)) {
+      showNotification("Las coordenadas X,Y caen fuera del DEM.", type = "error")
+      return(invisible())
+    }
+    updateNumericInput(session, "cam_z", value = ground_z + input$eye_height)
+  })
+
+  intrinsics <- reactive({
+    req(input$photo)
+    px <- monoplotr::focal_mm_to_px(
+      focal_mm = input$focal_mm, sensor_width_mm = input$sensor_w_mm,
+      image_width_px = img_w(), sensor_height_mm = input$sensor_h_mm,
+      image_height_px = img_h()
+    )
+    c(px, list(cx = img_w() / 2, cy = img_h() / 2))
+  })
+
+  empty_gcps <- data.frame(px = numeric(0), py = numeric(0),
+                            wx = numeric(0), wy = numeric(0), wz = numeric(0))
+  gcps <- reactiveVal(empty_gcps)
+
+  pending_pixel <- reactiveVal(NULL)
+  pending_world <- reactiveVal(NULL)
+  located_point <- reactiveVal(NULL)
+
+  observeEvent(input$photo_click, {
+    req(input$photo)
+    px <- input$photo_click$x
+    py <- img_h() - input$photo_click$y
+
+    if (identical(input$click_mode, "gcp")) {
+      pending_pixel(c(x = px, y = py))
+    } else {
+      fr <- fit()
+      if (is.null(fr)) {
+        showNotification("Se necesitan al menos 3 GCP para estimar la pose antes de ubicar puntos.", type = "warning")
+        return(invisible())
+      }
+      req(input$dem)
+      k <- intrinsics()
+      pt <- monoplotr::ray_dem_intersect(px, py, cam_pos(), fr$R, k$fx, k$fy,
+                                          k$cx, k$cy, dem_r())
+      located_point(pt)
+    }
+  })
+
+  observeEvent(input$dem_click, {
+    req(input$dem)
+    wx <- input$dem_click$x
+    wy <- input$dem_click$y
+    wz <- as.numeric(terra::extract(dem_r(), matrix(c(wx, wy), 1))[, 1])
+    if (is.na(wz)) {
+      showNotification("Ese punto cae fuera del DEM.", type = "error")
+      return(invisible())
+    }
+    pending_world(c(x = wx, y = wy, z = wz))
+  })
+
+  observeEvent(input$add_gcp, {
+    pp <- pending_pixel(); pw <- pending_world()
+    if (is.null(pp) || is.null(pw)) {
+      showNotification("Falta marcar el pixel en la foto y/o el punto en el DEM.", type = "warning")
+      return(invisible())
+    }
+    gcps(rbind(gcps(), data.frame(px = pp["x"], py = pp["y"],
+                                   wx = pw["x"], wy = pw["y"], wz = pw["z"])))
+    pending_pixel(NULL); pending_world(NULL)
+  })
+
+  observeEvent(input$remove_gcp, {
+    sel <- input$gcp_table_rows_selected
+    if (length(sel) == 0) return(invisible())
+    gcps(gcps()[-sel, , drop = FALSE])
+  })
+
+  observeEvent(input$upload_gcps, {
+    req(input$upload_gcps)
+    df <- utils::read.csv(input$upload_gcps$datapath)
+    req(all(c("px", "py", "wx", "wy", "wz") %in% names(df)))
+    gcps(df[, c("px", "py", "wx", "wy", "wz")])
+  })
+
+  output$download_gcps <- downloadHandler(
+    filename = function() "gcps.csv",
+    content = function(file) utils::write.csv(gcps(), file, row.names = FALSE)
+  )
+
+  fit <- reactive({
+    g <- gcps()
+    cp <- cam_pos_safe()
+    if (nrow(g) < 3 || is.null(cp) || is.null(input$photo)) return(NULL)
+    k <- intrinsics()
+    tryCatch(
+      monoplotr::resect_camera(as.matrix(g[, c("wx", "wy", "wz")]),
+                                as.matrix(g[, c("px", "py")]),
+                                cp, k$fx, k$fy, k$cx, k$cy),
+      error = function(e) NULL
+    )
+  })
+
+  viewshed_r <- reactive({
+    cp <- cam_pos_safe()
+    if (!isTRUE(input$show_viewshed) || is.null(cp) || is.null(input$dem)) return(NULL)
+    loc <- matrix(cp[1:2], 1)
+    obs_h <- cp[3] - as.numeric(terra::extract(dem_r(), loc)[, 1])
+    tryCatch(terra::viewshed(dem_r(), loc, observer = obs_h), error = function(e) NULL)
+  })
+
+  output$pixel_pend <- renderText({
+    pp <- pending_pixel()
+    if (is.null(pp)) "Pixel pendiente: (ninguno)"
+    else sprintf("Pixel pendiente: x=%.1f  y=%.1f", pp["x"], pp["y"])
+  })
+
+  output$world_pend <- renderText({
+    pw <- pending_world()
+    if (is.null(pw)) "Punto pendiente: (ninguno)"
+    else sprintf("Punto pendiente: X=%.2f  Y=%.2f  Z=%.2f", pw["x"], pw["y"], pw["z"])
+  })
+
+  output$photo_plot <- renderPlot({
+    validate(need(input$photo, "Sube una foto para comenzar."))
+    validate(need(terra::nlyr(photo_r()) >= 3,
+                  "La foto debe ser a color (RGB); esta imagen tiene una sola banda."))
+    terra::plotRGB(photo_r())
+    g <- gcps()
+    if (nrow(g) > 0) points(g$px, img_h() - g$py, col = "yellow", pch = 19, cex = 1.3)
+    pp <- pending_pixel()
+    if (!is.null(pp)) points(pp["x"], img_h() - pp["y"], col = "cyan", pch = 4, lwd = 3, cex = 1.6)
+  })
+
+  output$dem_plot <- renderPlot({
+    validate(need(input$dem, "Sube un DEM para comenzar."))
+    vs <- viewshed_r()
+    if (!is.null(vs)) {
+      terra::plot(dem_r(), col = grDevices::gray.colors(50), legend = FALSE)
+      terra::plot(vs, col = c(grDevices::adjustcolor("black", alpha.f = 0.45), NA),
+                  legend = FALSE, add = TRUE)
+    } else {
+      terra::plot(dem_r())
+    }
+    cp <- cam_pos_safe()
+    if (!is.null(cp)) points(cp[1], cp[2], col = "blue", pch = 17, cex = 1.6)
+    g <- gcps()
+    if (nrow(g) > 0) points(g$wx, g$wy, col = "yellow", pch = 19, cex = 1.3)
+    pw <- pending_world()
+    if (!is.null(pw)) points(pw["x"], pw["y"], col = "cyan", pch = 4, lwd = 3, cex = 1.6)
+    lp <- located_point()
+    if (!is.null(lp)) points(lp[1], lp[2], col = "red", pch = 8, lwd = 3, cex = 1.8)
+  })
+
+  output$gcp_table <- DT::renderDT({
+    g <- gcps()
+    fr <- fit()
+    if (nrow(g) == 0) {
+      g$resid_px <- numeric(0)
+    } else if (!is.null(fr) && nrow(g) == nrow(fr$residuals)) {
+      g$resid_px <- sqrt(rowSums(fr$residuals^2))
+    } else {
+      g$resid_px <- rep(NA_real_, nrow(g))
+    }
+    DT::datatable(g, selection = "multiple", rownames = FALSE) |>
+      DT::formatRound(columns = c("px", "py", "wx", "wy", "wz", "resid_px"), digits = 2)
+  })
+
+  output$fit_status <- renderText({
+    n <- nrow(gcps())
+    fr <- fit()
+    if (n < 3) {
+      sprintf("GCPs: %d (se necesitan al menos 3 para estimar la orientacion)", n)
+    } else if (is.null(fr)) {
+      sprintf("GCPs: %d. El ajuste no convergio.", n)
+    } else {
+      lp <- located_point()
+      loc_txt <- if (is.null(lp)) "" else sprintf("\nUltimo punto ubicado: X=%.2f Y=%.2f Z=%.2f", lp[1], lp[2], lp[3])
+      sprintf("GCPs: %d   RMSE de reproyeccion: %.2f px%s", n, fr$rmse, loc_txt)
+    }
+  })
+}
+
+shinyApp(ui, server)
