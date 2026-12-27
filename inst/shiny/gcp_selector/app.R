@@ -32,7 +32,7 @@ ui <- fluidPage(
       width = 3,
       fileInput("photo", "Foto oblicua", accept = c(".jpg", ".jpeg", ".png", ".tif", ".tiff")),
       fileInput("dem", "DEM (raster georreferenciado)", accept = c(".tif", ".tiff", ".asc")),
-      fileInput("ortho", "Ortofoto / imagen de satelite (raster RGB, opcional)",
+      fileInput("ortho", "Ortofoto / imagen de satelite (raster RGB) -- subela: sin ella no hay forma de reconocer el sitio para elegir los GCP",
                 accept = c(".tif", ".tiff")),
       tags$hr(),
       tags$b("Posicion de la camara (conocida)"),
@@ -64,7 +64,7 @@ ui <- fluidPage(
       fluidRow(
         column(6, h4("Foto"), plotOutput("photo_plot", click = "photo_click", height = "450px"),
                verbatimTextOutput("pixel_pend")),
-        column(6, h4("DEM"), plotOutput("dem_plot", click = "dem_click", height = "450px"),
+        column(6, h4("Mapa (ortofoto si la subiste; si no, el DEM)"), plotOutput("dem_plot", click = "dem_click", height = "450px"),
                verbatimTextOutput("world_pend"))
       ),
       fluidRow(
@@ -303,13 +303,20 @@ server <- function(input, output, session) {
 
   output$dem_plot <- renderPlot({
     validate(need(input$dem, "Sube un DEM para comenzar."))
-    vs <- viewshed_r()
-    if (!is.null(vs)) {
-      terra::plot(dem_r(), col = grDevices::gray.colors(50), legend = FALSE)
-      terra::plot(vs, col = c(grDevices::adjustcolor("black", alpha.f = 0.45), NA),
-                  legend = FALSE, add = TRUE)
+    # Pick a GCP by matching what you SEE: an elevation-colored DEM has no
+    # recognizable landmarks, so the orthophoto/satellite image (when
+    # uploaded) is the basemap here -- the DEM itself is only sampled
+    # in the background for the Z value, never shown on its own once a
+    # real-world image is available.
+    if (!is.null(input$ortho)) {
+      terra::plotRGB(ortho_r())
     } else {
       terra::plot(dem_r())
+    }
+    vs <- viewshed_r()
+    if (!is.null(vs)) {
+      terra::plot(vs, col = c(grDevices::adjustcolor("black", alpha.f = 0.45), NA),
+                  legend = FALSE, add = TRUE)
     }
     cp <- cam_pos_safe()
     if (!is.null(cp)) points(cp[1], cp[2], col = "blue", pch = 17, cex = 1.6)
