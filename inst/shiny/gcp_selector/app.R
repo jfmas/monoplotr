@@ -27,6 +27,8 @@ ui <- fluidPage(
       width = 3,
       fileInput("photo", "Foto oblicua", accept = c(".jpg", ".jpeg", ".png", ".tif", ".tiff")),
       fileInput("dem", "DEM (raster georreferenciado)", accept = c(".tif", ".tiff", ".asc")),
+      fileInput("ortho", "Ortofoto / imagen de satelite (raster RGB, opcional)",
+                accept = c(".tif", ".tiff")),
       tags$hr(),
       tags$b("Posicion de la camara (conocida)"),
       numericInput("cam_x", "X", value = NA),
@@ -46,7 +48,11 @@ ui <- fluidPage(
       tags$hr(),
       downloadButton("download_gcps", "Descargar GCPs (CSV)", width = "100%"),
       tags$br(), tags$br(),
-      fileInput("upload_gcps", "Cargar GCPs (CSV)", accept = ".csv")
+      fileInput("upload_gcps", "Cargar GCPs (CSV)", accept = ".csv"),
+      tags$hr(),
+      tags$b("Comparacion visual (control de calidad de la pose)"),
+      numericInput("render_width", "Ancho de la vista sintetica (px)", value = 400, min = 100, max = 1200, step = 50),
+      actionButton("compare_btn", "Comparar foto real vs. vista sintetica", width = "100%")
     ),
     mainPanel(
       width = 9,
@@ -64,6 +70,13 @@ ui <- fluidPage(
                DT::DTOutput("gcp_table"),
                tags$hr(),
                verbatimTextOutput("fit_status")
+        )
+      ),
+      fluidRow(
+        column(12,
+               tags$hr(),
+               h4("Comparacion: foto real vs. vista sintetica (DEM + ortofoto, pose estimada)"),
+               plotOutput("synthetic_view_plot", height = "450px")
         )
       )
     )
@@ -213,6 +226,43 @@ server <- function(input, output, session) {
     # leak into comparisons like `fr$rmse > RMSE_WARN_PX` downstream
     if (!is.null(res) && !is.finite(res$rmse)) return(NULL)
     res
+  })
+
+  ortho_r <- reactive({
+    req(input$ortho)
+    terra::rast(input$ortho$datapath)
+  })
+
+  # Rendered only on button click (not on every reactive change): a full
+  # ray-marched render is much heavier than the other outputs, so it
+  # shouldn't re-fire on every GCP tweak -- the user asks for it when ready
+  # to check the current pose.
+  synthetic_view <- eventReactive(input$compare_btn, {
+    req(input$photo, input$dem, input$ortho)
+    fr <- fit()
+    if (is.null(fr)) return(NULL)
+    k <- intrinsics()
+    scale <- input$render_width / img_w()
+    width <- max(1, round(img_w() * scale))
+    height <- max(1, round(img_h() * scale))
+    ext_d <- terra::ext(dem_r())
+    max_dist <- 1.2 * sqrt((ext_d[2] - ext_d[1])^2 + (ext_d[4] - ext_d[3])^2)
+    step <- max(terra::res(dem_r())[1], 1)
+    tryCatch(
+      monoplotr::render_synthetic_view(cam_pos_safe(), fr$R, k$fx * scale, k$fy * scale,
+                                        k$cx * scale, k$cy * scale, width, height,
+                                        dem_r(), ortho_r(), max_dist = max_dist, step = step),
+      error = function(e) NULL
+    )
+  })
+
+  output$synthetic_view_plot <- renderPlot({
+    validate(need(input$compare_btn > 0, "Pulsa \"Comparar foto real vs. vista sintetica\" para generarla."))
+    validate(need(input$ortho, "Sube una ortofoto/imagen de satelite para poder comparar."))
+    validate(need(!is.null(fit()), "Necesitas al menos 3 GCP con un ajuste valido (ver RMSE arriba) antes de comparar."))
+    view <- synthetic_view()
+    validate(need(!is.null(view), "No se pudo generar la vista sintetica (revisa DEM/ortofoto/pose)."))
+    terra::plotRGB(view)
   })
 
   viewshed_r <- reactive({
