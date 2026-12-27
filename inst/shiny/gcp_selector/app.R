@@ -13,6 +13,11 @@
 
 library(shiny)
 
+# Shiny's default upload cap is 5 MB -- real orthophotos, DEMs and
+# full-resolution camera photos routinely exceed that. 500 MB covers a
+# generous single-scene raster; raise further if your orthophoto is bigger.
+options(shiny.maxRequestSize = 500 * 1024^2)
+
 # RMSE above this (pixels) is treated as a sign of a poorly conditioned
 # resection (e.g. GCPs clustered/collinear, a wrong click, or -- per the
 # GPS/DEM sensitivity analysis -- a camera position or DEM elevation that's
