@@ -530,7 +530,7 @@ server <- function(input, output, session) {
     fr <- fit()
     if (nrow(g) == 0) {
       g$resid_px <- numeric(0)
-    } else if (!is.null(fr) && nrow(g) == nrow(fr$residuals)) {
+    } else if (!is.null(fr) && !is.null(fr$residuals) && nrow(g) == nrow(fr$residuals)) {
       g$resid_px <- sqrt(rowSums(fr$residuals^2))
     } else {
       g$resid_px <- rep(NA_real_, nrow(g))
