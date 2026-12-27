@@ -63,18 +63,28 @@ ui <- fluidPage(
       width = 9,
       fluidRow(
         column(6, h4("Foto"),
-               tags$small("Doble clic en un punto para centrar el zoom ahi. Ajusta el nivel de zoom con las flechas del campo (no requiere arrastrar, sirve con trackpad)."),
+               tags$small("Doble clic en un punto para centrar el zoom ahi. Ajusta el zoom y navega con los botones (todo a clics, sin arrastrar, sirve con trackpad)."),
                plotOutput("photo_plot", click = "photo_click", dblclick = "photo_dblclick", height = "450px"),
                tags$span("Zoom:", style = "margin-right: 6px;"),
                numericInput("photo_zoom_level", NULL, value = 1, min = 1, max = 30, step = 1, width = "80px"),
                actionButton("photo_zoom_reset", "Restablecer zoom"),
+               tags$div(style = "margin-top: 6px;",
+                        actionButton("photo_pan_left", "◀"),
+                        actionButton("photo_pan_up", "▲"),
+                        actionButton("photo_pan_down", "▼"),
+                        actionButton("photo_pan_right", "▶")),
                verbatimTextOutput("pixel_pend")),
         column(6, h4("Mapa (ortofoto si la subiste; si no, el DEM)"),
-               tags$small("Doble clic en un punto para centrar el zoom ahi. Ajusta el nivel de zoom con las flechas del campo (no requiere arrastrar, sirve con trackpad)."),
+               tags$small("Doble clic en un punto para centrar el zoom ahi. Ajusta el zoom y navega con los botones (todo a clics, sin arrastrar, sirve con trackpad)."),
                plotOutput("dem_plot", click = "dem_click", dblclick = "map_dblclick", height = "450px"),
                tags$span("Zoom:", style = "margin-right: 6px;"),
                numericInput("map_zoom_level", NULL, value = 1, min = 1, max = 30, step = 1, width = "80px"),
                actionButton("map_zoom_reset", "Restablecer zoom"),
+               tags$div(style = "margin-top: 6px;",
+                        actionButton("map_pan_left", "◀"),
+                        actionButton("map_pan_up", "▲"),
+                        actionButton("map_pan_down", "▼"),
+                        actionButton("map_pan_right", "▶")),
                verbatimTextOutput("world_pend"))
       ),
       fluidRow(
@@ -182,6 +192,40 @@ server <- function(input, output, session) {
     map_center(NULL)
     updateNumericInput(session, "map_zoom_level", value = 1)
   })
+
+  # Pan buttons: move the zoom center by a fraction of the CURRENT visible
+  # span (so a click pans a similar relative amount regardless of zoom
+  # level), with plain clicks only -- the drag-based "hand tool" would hit
+  # the same trackpad limitation that ruled out brush-to-zoom.
+  PAN_STEP_FRACTION <- 0.3
+
+  pan_photo <- function(dx_sign, dy_sign) {
+    z <- input$photo_zoom_level
+    if (is.null(z) || !is.finite(z) || z < 1) z <- 1
+    ctr <- photo_center()
+    if (is.null(ctr)) ctr <- c(img_w() / 2, img_h() / 2)
+    photo_center(c(ctr[1] + dx_sign * (img_w() / z) * PAN_STEP_FRACTION,
+                   ctr[2] + dy_sign * (img_h() / z) * PAN_STEP_FRACTION))
+  }
+  observeEvent(input$photo_pan_left,  pan_photo(-1, 0))
+  observeEvent(input$photo_pan_right, pan_photo(1, 0))
+  observeEvent(input$photo_pan_up,    pan_photo(0, 1))
+  observeEvent(input$photo_pan_down,  pan_photo(0, -1))
+
+  pan_map <- function(dx_sign, dy_sign) {
+    req(input$dem)
+    z <- input$map_zoom_level
+    if (is.null(z) || !is.finite(z) || z < 1) z <- 1
+    e <- terra::ext(dem_r())
+    ctr <- map_center()
+    if (is.null(ctr)) ctr <- c((e[1] + e[2]) / 2, (e[3] + e[4]) / 2)
+    map_center(c(ctr[1] + dx_sign * ((e[2] - e[1]) / z) * PAN_STEP_FRACTION,
+                 ctr[2] + dy_sign * ((e[4] - e[3]) / z) * PAN_STEP_FRACTION))
+  }
+  observeEvent(input$map_pan_left,  pan_map(-1, 0))
+  observeEvent(input$map_pan_right, pan_map(1, 0))
+  observeEvent(input$map_pan_up,    pan_map(0, 1))
+  observeEvent(input$map_pan_down,  pan_map(0, -1))
 
   photo_zoom <- reactive({
     z <- input$photo_zoom_level
