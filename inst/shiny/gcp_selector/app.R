@@ -63,15 +63,17 @@ ui <- fluidPage(
       width = 9,
       fluidRow(
         column(6, h4("Foto"),
-               tags$small("Arrastra para seleccionar un area + doble clic para acercar. Doble clic sin seleccion para alejar."),
-               plotOutput("photo_plot", click = "photo_click", dblclick = "photo_dblclick",
-                          brush = brushOpts(id = "photo_brush", resetOnNew = TRUE), height = "450px"),
+               tags$small("Doble clic en un punto para centrar el zoom ahi. Ajusta el nivel de zoom con las flechas del campo (no requiere arrastrar, sirve con trackpad)."),
+               plotOutput("photo_plot", click = "photo_click", dblclick = "photo_dblclick", height = "450px"),
+               tags$span("Zoom:", style = "margin-right: 6px;"),
+               numericInput("photo_zoom_level", NULL, value = 1, min = 1, max = 30, step = 1, width = "80px"),
                actionButton("photo_zoom_reset", "Restablecer zoom"),
                verbatimTextOutput("pixel_pend")),
         column(6, h4("Mapa (ortofoto si la subiste; si no, el DEM)"),
-               tags$small("Arrastra para seleccionar un area + doble clic para acercar. Doble clic sin seleccion para alejar."),
-               plotOutput("dem_plot", click = "dem_click", dblclick = "map_dblclick",
-                          brush = brushOpts(id = "map_brush", resetOnNew = TRUE), height = "450px"),
+               tags$small("Doble clic en un punto para centrar el zoom ahi. Ajusta el nivel de zoom con las flechas del campo (no requiere arrastrar, sirve con trackpad)."),
+               plotOutput("dem_plot", click = "dem_click", dblclick = "map_dblclick", height = "450px"),
+               tags$span("Zoom:", style = "margin-right: 6px;"),
+               numericInput("map_zoom_level", NULL, value = 1, min = 1, max = 30, step = 1, width = "80px"),
                actionButton("map_zoom_reset", "Restablecer zoom"),
                verbatimTextOutput("world_pend"))
       ),
@@ -156,31 +158,47 @@ server <- function(input, output, session) {
   pending_world <- reactiveVal(NULL)
   located_point <- reactiveVal(NULL)
 
-  # Zoom state per panel (NULL = full extent). Coordinates are in the same
-  # "plot-native" system terra uses (brush/click coordinates match it
-  # directly), so they can be fed straight back as xlim/ylim.
-  photo_zoom <- reactiveValues(x = NULL, y = NULL)
-  map_zoom <- reactiveValues(x = NULL, y = NULL)
+  # Zoom per panel: double-click sets the CENTER (no drag needed -- a brush
+  # selection requires holding a mouse button while moving, which is
+  # awkward to impossible on a trackpad with no separate button); the
+  # numeric zoom level is a plain click-the-arrows input, also drag-free.
+  # Center is NULL until the first double-click (full extent, zoom level
+  # is then irrelevant).
+  photo_center <- reactiveVal(NULL)
+  map_center <- reactiveVal(NULL)
 
   observeEvent(input$photo_dblclick, {
-    b <- input$photo_brush
-    if (!is.null(b)) {
-      photo_zoom$x <- c(b$xmin, b$xmax); photo_zoom$y <- c(b$ymin, b$ymax)
-    } else {
-      photo_zoom$x <- NULL; photo_zoom$y <- NULL
-    }
+    photo_center(c(input$photo_dblclick$x, input$photo_dblclick$y))
   })
-  observeEvent(input$photo_zoom_reset, { photo_zoom$x <- NULL; photo_zoom$y <- NULL })
+  observeEvent(input$photo_zoom_reset, {
+    photo_center(NULL)
+    updateNumericInput(session, "photo_zoom_level", value = 1)
+  })
 
   observeEvent(input$map_dblclick, {
-    b <- input$map_brush
-    if (!is.null(b)) {
-      map_zoom$x <- c(b$xmin, b$xmax); map_zoom$y <- c(b$ymin, b$ymax)
-    } else {
-      map_zoom$x <- NULL; map_zoom$y <- NULL
-    }
+    map_center(c(input$map_dblclick$x, input$map_dblclick$y))
   })
-  observeEvent(input$map_zoom_reset, { map_zoom$x <- NULL; map_zoom$y <- NULL })
+  observeEvent(input$map_zoom_reset, {
+    map_center(NULL)
+    updateNumericInput(session, "map_zoom_level", value = 1)
+  })
+
+  photo_zoom <- reactive({
+    z <- input$photo_zoom_level
+    ctr <- photo_center()
+    if (is.null(ctr) || is.null(z) || !is.finite(z) || z <= 1) return(list(x = NULL, y = NULL))
+    list(x = ctr[1] + c(-1, 1) * img_w() / (2 * z),
+         y = ctr[2] + c(-1, 1) * img_h() / (2 * z))
+  })
+
+  map_zoom <- reactive({
+    z <- input$map_zoom_level
+    ctr <- map_center()
+    if (is.null(ctr) || is.null(z) || !is.finite(z) || z <= 1 || is.null(input$dem)) return(list(x = NULL, y = NULL))
+    e <- terra::ext(dem_r())
+    list(x = ctr[1] + c(-1, 1) * (e[2] - e[1]) / (2 * z),
+         y = ctr[2] + c(-1, 1) * (e[4] - e[3]) / (2 * z))
+  })
 
   observeEvent(input$photo_click, {
     req(input$photo)
@@ -328,7 +346,8 @@ server <- function(input, output, session) {
     validate(need(input$photo, "Sube una foto para comenzar."))
     validate(need(terra::nlyr(photo_r()) >= 3,
                   "La foto debe ser a color (RGB); esta imagen tiene una sola banda."))
-    terra::plotRGB(photo_r(), xlim = photo_zoom$x, ylim = photo_zoom$y)
+    zz <- photo_zoom()
+    terra::plotRGB(photo_r(), xlim = zz$x, ylim = zz$y)
     g <- gcps()
     if (nrow(g) > 0) points(g$px, img_h() - g$py, col = "yellow", pch = 19, cex = 1.3)
     pp <- pending_pixel()
@@ -342,10 +361,11 @@ server <- function(input, output, session) {
     # uploaded) is the basemap here -- the DEM itself is only sampled
     # in the background for the Z value, never shown on its own once a
     # real-world image is available.
+    zz <- map_zoom()
     if (!is.null(input$ortho)) {
-      terra::plotRGB(ortho_r(), xlim = map_zoom$x, ylim = map_zoom$y)
+      terra::plotRGB(ortho_r(), xlim = zz$x, ylim = zz$y)
     } else {
-      terra::plot(dem_r(), xlim = map_zoom$x, ylim = map_zoom$y)
+      terra::plot(dem_r(), xlim = zz$x, ylim = zz$y)
     }
     vs <- viewshed_r()
     if (!is.null(vs)) {
