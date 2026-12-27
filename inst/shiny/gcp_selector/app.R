@@ -62,9 +62,17 @@ ui <- fluidPage(
     mainPanel(
       width = 9,
       fluidRow(
-        column(6, h4("Foto"), plotOutput("photo_plot", click = "photo_click", height = "450px"),
+        column(6, h4("Foto"),
+               tags$small("Arrastra para seleccionar un area + doble clic para acercar. Doble clic sin seleccion para alejar."),
+               plotOutput("photo_plot", click = "photo_click", dblclick = "photo_dblclick",
+                          brush = brushOpts(id = "photo_brush", resetOnNew = TRUE), height = "450px"),
+               actionButton("photo_zoom_reset", "Restablecer zoom"),
                verbatimTextOutput("pixel_pend")),
-        column(6, h4("Mapa (ortofoto si la subiste; si no, el DEM)"), plotOutput("dem_plot", click = "dem_click", height = "450px"),
+        column(6, h4("Mapa (ortofoto si la subiste; si no, el DEM)"),
+               tags$small("Arrastra para seleccionar un area + doble clic para acercar. Doble clic sin seleccion para alejar."),
+               plotOutput("dem_plot", click = "dem_click", dblclick = "map_dblclick",
+                          brush = brushOpts(id = "map_brush", resetOnNew = TRUE), height = "450px"),
+               actionButton("map_zoom_reset", "Restablecer zoom"),
                verbatimTextOutput("world_pend"))
       ),
       fluidRow(
@@ -147,6 +155,32 @@ server <- function(input, output, session) {
   pending_pixel <- reactiveVal(NULL)
   pending_world <- reactiveVal(NULL)
   located_point <- reactiveVal(NULL)
+
+  # Zoom state per panel (NULL = full extent). Coordinates are in the same
+  # "plot-native" system terra uses (brush/click coordinates match it
+  # directly), so they can be fed straight back as xlim/ylim.
+  photo_zoom <- reactiveValues(x = NULL, y = NULL)
+  map_zoom <- reactiveValues(x = NULL, y = NULL)
+
+  observeEvent(input$photo_dblclick, {
+    b <- input$photo_brush
+    if (!is.null(b)) {
+      photo_zoom$x <- c(b$xmin, b$xmax); photo_zoom$y <- c(b$ymin, b$ymax)
+    } else {
+      photo_zoom$x <- NULL; photo_zoom$y <- NULL
+    }
+  })
+  observeEvent(input$photo_zoom_reset, { photo_zoom$x <- NULL; photo_zoom$y <- NULL })
+
+  observeEvent(input$map_dblclick, {
+    b <- input$map_brush
+    if (!is.null(b)) {
+      map_zoom$x <- c(b$xmin, b$xmax); map_zoom$y <- c(b$ymin, b$ymax)
+    } else {
+      map_zoom$x <- NULL; map_zoom$y <- NULL
+    }
+  })
+  observeEvent(input$map_zoom_reset, { map_zoom$x <- NULL; map_zoom$y <- NULL })
 
   observeEvent(input$photo_click, {
     req(input$photo)
@@ -294,7 +328,7 @@ server <- function(input, output, session) {
     validate(need(input$photo, "Sube una foto para comenzar."))
     validate(need(terra::nlyr(photo_r()) >= 3,
                   "La foto debe ser a color (RGB); esta imagen tiene una sola banda."))
-    terra::plotRGB(photo_r())
+    terra::plotRGB(photo_r(), xlim = photo_zoom$x, ylim = photo_zoom$y)
     g <- gcps()
     if (nrow(g) > 0) points(g$px, img_h() - g$py, col = "yellow", pch = 19, cex = 1.3)
     pp <- pending_pixel()
@@ -309,9 +343,9 @@ server <- function(input, output, session) {
     # in the background for the Z value, never shown on its own once a
     # real-world image is available.
     if (!is.null(input$ortho)) {
-      terra::plotRGB(ortho_r())
+      terra::plotRGB(ortho_r(), xlim = map_zoom$x, ylim = map_zoom$y)
     } else {
-      terra::plot(dem_r())
+      terra::plot(dem_r(), xlim = map_zoom$x, ylim = map_zoom$y)
     }
     vs <- viewshed_r()
     if (!is.null(vs)) {
