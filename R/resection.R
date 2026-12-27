@@ -157,13 +157,16 @@ resect_camera <- function(gcp_world = NULL, gcp_pixel = NULL, cam_pos, fx, fy = 
 #' image column), and what the GCP app overlays on the photo as a visual
 #' check of the current pose.
 #'
-#' @inheritParams world_to_pixel
+#' @param R 3x3 world-to-camera rotation matrix, e.g. from
+#'   [resect_camera()] or [camera_rotation()].
+#' @param fx,fy Focal length in pixels.
+#' @param cx,cy Principal point in pixels.
 #' @param horizon_profile A horizon profile from [dem_horizon()].
 #' @return A two-column matrix of predicted `(x, y)` pixel coordinates,
 #'   one row per azimuth with a finite elevation and a projection in
 #'   front of the camera, ordered by `x`.
-#' @noRd
-.predicted_skyline_curve <- function(R, fx, fy, cx, cy, horizon_profile) {
+#' @export
+predicted_skyline_curve <- function(R, fx, fy, cx, cy, horizon_profile) {
   az <- horizon_profile$azimuth_deg
   elev <- horizon_profile$elevation_deg
   keep <- !is.na(elev)
@@ -181,7 +184,7 @@ resect_camera <- function(gcp_world = NULL, gcp_pixel = NULL, cam_pos, fx, fy = 
 
 #' @noRd
 .skyline_residual <- function(skyline_pixel, R, fx, fy, cx, cy, horizon_profile) {
-  curve <- .predicted_skyline_curve(R, fx, fy, cx, cy, horizon_profile)
+  curve <- predicted_skyline_curve(R, fx, fy, cx, cy, horizon_profile)
   if (nrow(curve) < 2) {
     # candidate rotation currently puts (almost) the whole horizon behind
     # the camera -- no useful curve to compare against yet; a zero
