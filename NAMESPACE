@@ -3,6 +3,7 @@
 export(camera_rotation)
 export(focal_mm_to_px)
 export(ray_dem_intersect)
+export(render_synthetic_view)
 export(resect_camera)
 export(run_gcp_app)
 export(world_to_pixel)
