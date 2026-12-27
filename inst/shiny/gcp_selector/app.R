@@ -202,7 +202,12 @@ server <- function(input, output, session) {
   # fit()/photo_plot (same hazard as cam_pos() vs cam_pos_safe() above).
   horizon_profile_safe <- reactive({
     if (is.null(input$compute_horizon) || input$compute_horizon == 0) return(NULL)
-    horizon_profile()
+    # If the button was clicked before the DEM/camera position were ready,
+    # horizon_profile()'s internal req() leaves it permanently "aborted"
+    # until clicked again -- every subsequent read re-signals that silent
+    # stop. Catching it here (not just guarding on the click count above)
+    # is what actually stops it from blanking photo_plot/dem_plot.
+    tryCatch(horizon_profile(), error = function(e) NULL)
   })
 
   # Zoom per panel: double-click sets the CENTER (no drag needed -- a brush
