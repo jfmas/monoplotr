@@ -191,6 +191,21 @@ server <- function(input, output, session) {
 
   # Computed on demand (azimuth_step_deg finer than ~0.5 deg over a large
   # DEM can take a few seconds), not on every reactive change.
+  # A plain observeEvent (not the lazy eventReactive below) so the user
+  # always gets told what's missing the moment they click the button --
+  # eventReactive() only actually runs its body when something currently
+  # reads its value, which isn't the case until the photo and camera
+  # position are already set (fit() returns early before ever touching
+  # horizon_profile() otherwise), so a check placed only inside it could
+  # silently never fire.
+  observeEvent(input$compute_horizon, {
+    if (is.null(input$dem)) {
+      showNotification("Sube un DEM antes de calcular el horizonte.", type = "error")
+    } else if (is.null(cam_pos_safe())) {
+      showNotification("Completa la posicion de camara (X, Y, Z) antes de calcular el horizonte.", type = "error")
+    }
+  })
+
   horizon_profile <- eventReactive(input$compute_horizon, {
     req(input$dem)
     cp <- cam_pos_safe()
@@ -561,7 +576,7 @@ server <- function(input, output, session) {
       sprintf("%s\n(se necesitan al menos 3 puntos en total, segun el metodo elegido, para estimar la orientacion)", counts_txt)
     } else if (is.null(fr)) {
       if (method %in% c("horizon", "both") && is.null(horizon_profile_safe())) {
-        sprintf("%s\nFalta calcular el horizonte: pulsa \"Calcular horizonte desde el DEM\".", counts_txt)
+        sprintf("%s\nFalta calcular el horizonte: pulsa \"Calcular horizonte desde el DEM\" (revisa que el DEM este cargado y la posicion de camara X,Y,Z completa -- si falta algo, te avisara al pulsar el boton).", counts_txt)
       } else {
         sprintf("%s\nEl ajuste no convergio.", counts_txt)
       }
