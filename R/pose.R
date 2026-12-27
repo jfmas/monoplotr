@@ -33,6 +33,59 @@ camera_rotation <- function(omega, phi, kappa) {
   rx %*% ry %*% rz
 }
 
+#' Build a rotation matrix from a compass heading, tilt and roll
+#'
+#' An alternative, human-friendly way to specify (or guess) a camera
+#' orientation, instead of the abstract Euler angles used internally by
+#' [camera_rotation()]. Mainly useful as a starting guess for
+#' [resect_camera()]'s skyline-only mode (via its `init_heading_deg`
+#' argument), where the optimizer can otherwise land far from the true
+#' orientation unless seeded close to it -- e.g. from a compass reading,
+#' GPS track bearing, or just "I was facing roughly north-east".
+#'
+#' @param azimuth_deg Compass heading the camera was facing, in degrees
+#'   (0 = the world's +Y axis / "north", 90 = +X / "east", clockwise),
+#'   matching the azimuth convention used by [dem_horizon()].
+#' @param tilt_deg Tilt of the camera above (positive) or below (negative)
+#'   the horizontal plane, in degrees. Defaults to `0` (level).
+#' @param roll_deg Rotation of the camera around its own viewing axis
+#'   (0 = horizon level in the image), in degrees. Defaults to `0`.
+#'
+#' @return A 3x3 world-to-camera rotation matrix, in the same convention
+#'   as [camera_rotation()].
+#' @export
+#'
+#' @examples
+#' camera_rotation_from_heading(azimuth_deg = 45)
+#' camera_rotation_from_heading(azimuth_deg = 200, tilt_deg = 10, roll_deg = -2)
+camera_rotation_from_heading <- function(azimuth_deg, tilt_deg = 0, roll_deg = 0) {
+  forward <- .az_elev_to_dir(azimuth_deg, tilt_deg)
+  up <- c(0, 0, 1)
+  right <- c(forward[2] * up[3] - forward[3] * up[2],
+             forward[3] * up[1] - forward[1] * up[3],
+             forward[1] * up[2] - forward[2] * up[1])
+  right <- right / sqrt(sum(right^2))
+  down <- c(forward[2] * right[3] - forward[3] * right[2],
+            forward[3] * right[1] - forward[1] * right[3],
+            forward[1] * right[2] - forward[2] * right[1])
+  R <- rbind(right, down, forward)
+  if (det(R) < 0) R[1, ] <- -R[1, ]
+
+  if (roll_deg != 0) {
+    rk <- roll_deg * pi / 180
+    roll_mat <- matrix(c(cos(rk), -sin(rk), 0, sin(rk), cos(rk), 0, 0, 0, 1), 3, 3, byrow = TRUE)
+    R <- roll_mat %*% R
+  }
+  dimnames(R) <- NULL
+  R
+}
+
+#' @noRd
+.euler_from_rotation <- function(R, init = c(0, 0, 0)) {
+  obj <- function(p) sum((camera_rotation(p[1], p[2], p[3]) - R)^2)
+  stats::optim(init, obj, method = "L-BFGS-B")$par
+}
+
 #' Project world coordinates onto the image plane (pinhole camera model)
 #'
 #' Applies the collinearity equations to project one or more 3D world

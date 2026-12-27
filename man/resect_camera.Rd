@@ -2,25 +2,31 @@
 % Please edit documentation in R/resection.R
 \name{resect_camera}
 \alias{resect_camera}
-\title{Estimate camera orientation from ground control points (space resection)}
+\title{Estimate camera orientation from ground control points and/or a skyline}
 \usage{
 resect_camera(
-  gcp_world,
-  gcp_pixel,
+  gcp_world = NULL,
+  gcp_pixel = NULL,
   cam_pos,
   fx,
   fy = fx,
   cx,
   cy,
-  init = c(0, 0, 0)
+  skyline_pixel = NULL,
+  horizon_profile = NULL,
+  init = c(0, 0, 0),
+  init_heading_deg = NULL,
+  init_tilt_deg = 0,
+  init_roll_deg = 0
 )
 }
 \arguments{
 \item{gcp_world}{An n x 3 matrix/data frame of GCP world coordinates
-(X, Y, Z), e.g. picked on a georeferenced image/DEM.}
+(X, Y, Z). \code{NULL} (the default) to orient from the skyline alone.}
 
 \item{gcp_pixel}{An n x 2 matrix/data frame of the corresponding pixel
-coordinates (x, y) picked on the photograph.}
+coordinates (x, y) picked on the photograph. \code{NULL} (the default) to
+orient from the skyline alone.}
 
 \item{cam_pos}{Numeric vector of length 3: known camera position.}
 
@@ -28,30 +34,65 @@ coordinates (x, y) picked on the photograph.}
 
 \item{cx, cy}{Known principal point in pixels.}
 
+\item{skyline_pixel}{An m x 2 matrix/data frame of pixel coordinates
+(x, y) picked along the photo's skyline. \code{NULL} (the default) to
+orient from GCPs alone.}
+
+\item{horizon_profile}{A horizon profile from \code{\link[=dem_horizon]{dem_horizon()}}, required
+when \code{skyline_pixel} is supplied.}
+
 \item{init}{Numeric vector of length 3 with starting values for
 \code{c(omega, phi, kappa)}, in radians. Defaults to \code{c(0, 0, 0)}.}
+
+\item{init_heading_deg}{Optional rough compass heading the camera was
+facing (degrees, see \code{\link[=camera_rotation_from_heading]{camera_rotation_from_heading()}}), used to seed
+the search near the true orientation. Strongly recommended for
+skyline-only resection: unlike a GCP set, a skyline profile alone
+has a narrow (a few degrees wide) basin of attraction around the
+true orientation, so an unseeded search can converge to a
+plausible-looking but wrong pose.}
+
+\item{init_tilt_deg, init_roll_deg}{Optional rough tilt/roll to go with
+\code{init_heading_deg} (degrees). Both default to \code{0} (level, no roll).}
 }
 \value{
 A list with components:
 \item{R}{The estimated 3x3 world-to-camera rotation matrix.}
 \item{omega, phi, kappa}{The estimated Euler angles, in radians.}
-\item{rmse}{Root-mean-square reprojection error, in pixels.}
+\item{rmse}{Root-mean-square reprojection error, in pixels, across
+every point used (GCPs and/or skyline).}
 \item{residuals}{Per-GCP pixel residuals (x and y), as an n x 2
-matrix.}
+matrix, or \code{NULL} if no GCPs were used.}
+\item{skyline_residuals}{Per-skyline-point pixel residuals (x and
+y), as an m x 2 matrix, or \code{NULL} if no skyline points were used.}
 \item{fit}{The underlying \code{\link[minpack.lm:nls.lm]{minpack.lm::nls.lm()}} fit object.}
 }
 \description{
-Recovers the unknown orientation of a camera from a set of ground
-control points (GCPs) whose world coordinates and corresponding pixel
-coordinates in the photograph are both known, given a known camera
-position and known intrinsics (focal length, principal point). This is
-the inverse of \code{\link[=world_to_pixel]{world_to_pixel()}}: it finds the rotation matrix that
-minimizes the reprojection error of the GCPs.
+Recovers the unknown orientation of a camera given a known camera
+position and known intrinsics (focal length, principal point), using
+one or both of two independent sources of constraint:
 }
 \details{
-At least 3 non-collinear GCPs are required; in practice 5 or more,
-spread across the frame and across depth, are recommended for a stable
-and well-conditioned fit.
+\itemize{
+\item \strong{Ground control points (GCPs)}: pixel coordinates in the photograph
+paired with their known world coordinates (e.g. picked on a
+georeferenced image/DEM). This is the inverse of \code{\link[=world_to_pixel]{world_to_pixel()}}:
+it finds the rotation that minimizes the GCPs' reprojection error.
+\item \strong{Skyline (horizon)}: pixel coordinates picked along the visible
+ridge line against the sky, matched against a terrain horizon
+profile from \code{\link[=dem_horizon]{dem_horizon()}} computed at the (known) camera position.
+Useful when the scene has a clear skyline but few or no precise point
+correspondences are available (e.g. no usable orthophoto).
+}
+
+Supplying both at once combines their residuals (all in pixel units)
+into a single fit, which can stabilize the result when neither source
+alone has quite enough well-distributed points.
+
+At least 3 points in total (GCPs plus skyline points) are required; in
+practice more, spread across the frame/across depth (for GCPs) or
+across azimuth (for skyline points), are recommended for a stable and
+well-conditioned fit.
 }
 \examples{
 # see the package vignette / scripts/00_synthetic_validation.R for a
