@@ -171,6 +171,7 @@ predicted_skyline_curve <- function(R, fx, fy, cx, cy, horizon_profile) {
   elev <- horizon_profile$elevation_deg
   keep <- !is.na(elev)
   az <- az[keep]; elev <- elev[keep]
+  if (length(az) == 0) return(matrix(numeric(0), 0, 2, dimnames = list(NULL, c("x", "y"))))
 
   dirs <- t(mapply(.az_elev_to_dir, az, elev))
   cam_coords <- dirs %*% t(R)
@@ -186,10 +187,15 @@ predicted_skyline_curve <- function(R, fx, fy, cx, cy, horizon_profile) {
 .skyline_residual <- function(skyline_pixel, R, fx, fy, cx, cy, horizon_profile) {
   curve <- predicted_skyline_curve(R, fx, fy, cx, cy, horizon_profile)
   if (nrow(curve) < 2) {
-    # candidate rotation currently puts (almost) the whole horizon behind
-    # the camera -- no useful curve to compare against yet; a zero
-    # residual keeps nls.lm's Jacobian finite instead of propagating NA
-    return(matrix(0, nrow(skyline_pixel), 2))
+    # A candidate rotation that puts (almost) the whole horizon behind the
+    # camera (e.g. pointing straight down/up) has no useful curve to
+    # compare against. This MUST be a large, finite penalty, not zero: a
+    # zero residual here previously looked like a perfect fit to the
+    # optimizer, which is exactly the degenerate "camera facing straight
+    # down" rotation it then converged to on real photo data (RMSE
+    # reported as 0 px for a nonsense pose). Large-but-finite keeps
+    # nls.lm's Jacobian well-behaved while clearly marking this as bad.
+    return(matrix(1e4, nrow(skyline_pixel), 2, dimnames = list(NULL, c("x", "y"))))
   }
   pred_y <- stats::approx(curve[, "x"], curve[, "y"], xout = skyline_pixel[, 1], rule = 2)$y
   cbind(x = 0, y = pred_y - skyline_pixel[, 2])

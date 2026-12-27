@@ -49,7 +49,20 @@ ui <- fluidPage(
       tags$hr(),
       checkboxInput("show_viewshed", "Sombrear zonas no visibles desde la camara (viewshed)", value = FALSE),
       radioButtons("click_mode", "Modo de clic en la foto",
-                   choices = c("Agregar GCP" = "gcp", "Ubicar un punto nuevo" = "locate")),
+                   choices = c("Agregar GCP" = "gcp",
+                               "Agregar punto de horizonte" = "horizon",
+                               "Ubicar un punto nuevo" = "locate")),
+      tags$hr(),
+      tags$b("Metodo de orientacion"),
+      radioButtons("orient_method", NULL,
+                   choices = c("Solo GCP" = "gcp", "Solo horizonte" = "horizon", "Ambos" = "both")),
+      numericInput("horizon_az_step", "Paso de azimut del horizonte (grados)", value = 1, min = 0.2, max = 5, step = 0.2),
+      actionButton("compute_horizon", "Calcular horizonte desde el DEM", width = "100%"),
+      tags$small("El horizonte solo necesita puntos en la foto (sin segundo clic en el mapa): marca puntos a lo largo de la silueta cielo/montana."),
+      tags$br(), tags$br(),
+      tags$small("Rumbo aproximado (muy recomendado para el metodo de horizonte: sin el, el ajuste puede converger a una orientacion incorrecta)"),
+      numericInput("init_heading_deg", "Rumbo aproximado (grados, 0=Norte/+Y, sentido horario)", value = NA),
+      numericInput("init_tilt_deg", "Inclinacion aproximada (grados, 0=horizontal)", value = 0),
       tags$hr(),
       downloadButton("download_gcps", "Descargar GCPs (CSV)", width = "100%"),
       tags$br(), tags$br(),
@@ -92,7 +105,12 @@ ui <- fluidPage(
                actionButton("add_gcp", "Agregar par GCP pendiente"),
                actionButton("remove_gcp", "Eliminar fila(s) seleccionada(s)"),
                tags$hr(),
+               h5("Puntos de control (GCP)"),
                DT::DTOutput("gcp_table"),
+               tags$hr(),
+               h5("Puntos de horizonte"),
+               actionButton("remove_skyline", "Eliminar fila(s) seleccionada(s)"),
+               DT::DTOutput("skyline_table"),
                tags$hr(),
                verbatimTextOutput("fit_status")
         )
@@ -164,9 +182,28 @@ server <- function(input, output, session) {
                             wx = numeric(0), wy = numeric(0), wz = numeric(0))
   gcps <- reactiveVal(empty_gcps)
 
+  empty_skyline <- data.frame(px = numeric(0), py = numeric(0))
+  skyline_pts <- reactiveVal(empty_skyline)
+
   pending_pixel <- reactiveVal(NULL)
   pending_world <- reactiveVal(NULL)
   located_point <- reactiveVal(NULL)
+
+  # Computed on demand (azimuth_step_deg finer than ~0.5 deg over a large
+  # DEM can take a few seconds), not on every reactive change.
+  horizon_profile <- eventReactive(input$compute_horizon, {
+    req(input$dem)
+    cp <- cam_pos_safe()
+    req(cp)
+    monoplotr::dem_horizon(cp, dem_r(), azimuth_step_deg = input$horizon_az_step)
+  })
+  # Like cam_pos_safe(): calling an eventReactive before its button has ever
+  # fired raises req()'s silent-stop, which would otherwise propagate out of
+  # fit()/photo_plot (same hazard as cam_pos() vs cam_pos_safe() above).
+  horizon_profile_safe <- reactive({
+    if (is.null(input$compute_horizon) || input$compute_horizon == 0) return(NULL)
+    horizon_profile()
+  })
 
   # Zoom per panel: double-click sets the CENTER (no drag needed -- a brush
   # selection requires holding a mouse button while moving, which is
@@ -251,6 +288,8 @@ server <- function(input, output, session) {
 
     if (identical(input$click_mode, "gcp")) {
       pending_pixel(c(x = px, y = py))
+    } else if (identical(input$click_mode, "horizon")) {
+      skyline_pts(rbind(skyline_pts(), data.frame(px = px, py = py)))
     } else {
       fr <- fit()
       if (is.null(fr)) {
@@ -298,6 +337,12 @@ server <- function(input, output, session) {
     gcps(gcps()[-sel, , drop = FALSE])
   })
 
+  observeEvent(input$remove_skyline, {
+    sel <- input$skyline_table_rows_selected
+    if (length(sel) == 0) return(invisible())
+    skyline_pts(skyline_pts()[-sel, , drop = FALSE])
+  })
+
   observeEvent(input$upload_gcps, {
     req(input$upload_gcps)
     df <- utils::read.csv(input$upload_gcps$datapath)
@@ -311,20 +356,42 @@ server <- function(input, output, session) {
   )
 
   fit <- reactive({
-    g <- gcps()
     cp <- cam_pos_safe()
-    if (nrow(g) < 3 || is.null(cp) || is.null(input$photo)) return(NULL)
+    if (is.null(cp) || is.null(input$photo)) return(NULL)
+
+    method <- input$orient_method
+    use_gcp <- method %in% c("gcp", "both")
+    use_horizon <- method %in% c("horizon", "both")
+
+    g <- gcps()
+    gcp_world_arg <- NULL; gcp_pixel_arg <- NULL
+    if (use_gcp && nrow(g) > 0) {
+      gcp_world_arg <- as.matrix(g[, c("wx", "wy", "wz")])
+      gcp_pixel_arg <- as.matrix(g[, c("px", "py")])
+    }
+
+    sk <- skyline_pts()
+    hp <- if (use_horizon) horizon_profile_safe() else NULL
+    sky_arg <- if (use_horizon && !is.null(hp) && nrow(sk) > 0) as.matrix(sk) else NULL
+
+    n_gcp <- if (!is.null(gcp_world_arg)) nrow(gcp_world_arg) else 0
+    n_sky <- if (!is.null(sky_arg)) nrow(sky_arg) else 0
+    if (n_gcp + n_sky < 3) return(NULL)
+
     k <- intrinsics()
+    heading <- if (use_horizon && isTRUE(is.finite(input$init_heading_deg))) input$init_heading_deg else NULL
+    tilt <- if (isTRUE(is.finite(input$init_tilt_deg))) input$init_tilt_deg else 0
+
     res <- tryCatch(
-      monoplotr::resect_camera(as.matrix(g[, c("wx", "wy", "wz")]),
-                                as.matrix(g[, c("px", "py")]),
-                                cp, k$fx, k$fy, k$cx, k$cy),
+      monoplotr::resect_camera(gcp_world_arg, gcp_pixel_arg, cp, k$fx, k$fy, k$cx, k$cy,
+                                skyline_pixel = sky_arg, horizon_profile = hp,
+                                init_heading_deg = heading, init_tilt_deg = tilt),
       error = function(e) NULL
     )
-    # extremely degenerate GCPs (e.g. collinear, or from a bad CSV) can make
-    # nls.lm converge to a non-finite RMSE without throwing an R error;
-    # treat that the same as "did not converge" rather than letting NaN
-    # leak into comparisons like `fr$rmse > RMSE_WARN_PX` downstream
+    # extremely degenerate points (e.g. collinear GCPs, or a bad CSV) can
+    # make nls.lm converge to a non-finite RMSE without throwing an R
+    # error; treat that the same as "did not converge" rather than letting
+    # NaN leak into comparisons like `fr$rmse > RMSE_WARN_PX` downstream
     if (!is.null(res) && !is.finite(res$rmse)) return(NULL)
     res
   })
@@ -394,8 +461,20 @@ server <- function(input, output, session) {
     terra::plotRGB(photo_r(), xlim = zz$x, ylim = zz$y)
     g <- gcps()
     if (nrow(g) > 0) points(g$px, img_h() - g$py, col = "yellow", pch = 19, cex = 1.3)
+    sk <- skyline_pts()
+    if (nrow(sk) > 0) points(sk$px, img_h() - sk$py, col = "orange", pch = 17, cex = 1.3)
     pp <- pending_pixel()
     if (!is.null(pp)) points(pp["x"], img_h() - pp["y"], col = "cyan", pch = 4, lwd = 3, cex = 1.6)
+
+    # Visual QC: the DEM's predicted skyline under the current pose, so you
+    # can see at a glance whether it tracks the real ridge line in the photo.
+    fr <- fit()
+    hp <- horizon_profile_safe()
+    if (!is.null(fr) && !is.null(hp) && input$orient_method %in% c("horizon", "both")) {
+      k <- intrinsics()
+      curve <- monoplotr::predicted_skyline_curve(fr$R, k$fx, k$fy, k$cx, k$cy, hp)
+      if (nrow(curve) > 1) lines(curve[, "x"], img_h() - curve[, "y"], col = "orange", lwd = 2)
+    }
   })
 
   output$dem_plot <- renderPlot({
@@ -447,20 +526,47 @@ server <- function(input, output, session) {
                        backgroundColor = DT::styleInterval(RMSE_WARN_PX, c("white", "#f8d7da")))
   })
 
-  output$fit_status <- renderText({
-    n <- nrow(gcps())
+  output$skyline_table <- DT::renderDT({
+    sk <- skyline_pts()
     fr <- fit()
-    if (n < 3) {
-      sprintf("GCPs: %d (se necesitan al menos 3 para estimar la orientacion)", n)
+    if (nrow(sk) == 0) {
+      sk$resid_px <- numeric(0)
+    } else if (!is.null(fr) && !is.null(fr$skyline_residuals) && nrow(sk) == nrow(fr$skyline_residuals)) {
+      sk$resid_px <- sqrt(rowSums(fr$skyline_residuals^2))
+    } else {
+      sk$resid_px <- rep(NA_real_, nrow(sk))
+    }
+    DT::datatable(sk, selection = "multiple", rownames = FALSE) |>
+      DT::formatRound(columns = c("px", "py", "resid_px"), digits = 2) |>
+      DT::formatStyle("resid_px",
+                       backgroundColor = DT::styleInterval(RMSE_WARN_PX, c("white", "#f8d7da")))
+  })
+
+  output$fit_status <- renderText({
+    method <- input$orient_method
+    n_gcp <- nrow(gcps())
+    n_sky <- nrow(skyline_pts())
+    n_used <- (if (method %in% c("gcp", "both")) n_gcp else 0) +
+      (if (method %in% c("horizon", "both")) n_sky else 0)
+    fr <- fit()
+
+    counts_txt <- sprintf("GCPs: %d   Puntos de horizonte: %d   (metodo activo: %s)", n_gcp, n_sky, method)
+
+    if (n_used < 3) {
+      sprintf("%s\n(se necesitan al menos 3 puntos en total, segun el metodo elegido, para estimar la orientacion)", counts_txt)
     } else if (is.null(fr)) {
-      sprintf("GCPs: %d. El ajuste no convergio.", n)
+      if (method %in% c("horizon", "both") && is.null(horizon_profile_safe())) {
+        sprintf("%s\nFalta calcular el horizonte: pulsa \"Calcular horizonte desde el DEM\".", counts_txt)
+      } else {
+        sprintf("%s\nEl ajuste no convergio.", counts_txt)
+      }
     } else {
       lp <- located_point()
       loc_txt <- if (is.null(lp)) "" else sprintf("\nUltimo punto ubicado: X=%.2f Y=%.2f Z=%.2f", lp[1], lp[2], lp[3])
       warn_txt <- if (fr$rmse > RMSE_WARN_PX) {
-        "\n⚠ RMSE alto: la pose puede estar mal condicionada. Revisa los GCPs resaltados en rojo (puntos agrupados, colineales, o mal ubicados), o agrega mas puntos repartidos en profundidad."
+        "\n⚠ RMSE alto: la pose puede estar mal condicionada. Revisa los puntos resaltados en rojo (agrupados, colineales, o mal ubicados), agrega mas puntos, o -- en modo horizonte -- da un rumbo aproximado mas preciso."
       } else ""
-      sprintf("GCPs: %d   RMSE de reproyeccion: %.2f px%s%s", n, fr$rmse, loc_txt, warn_txt)
+      sprintf("%s\nRMSE de reproyeccion: %.2f px%s%s", counts_txt, fr$rmse, loc_txt, warn_txt)
     }
   })
 }
