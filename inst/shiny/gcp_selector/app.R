@@ -586,7 +586,21 @@ server <- function(input, output, session) {
       warn_txt <- if (fr$rmse > RMSE_WARN_PX) {
         "\n⚠ RMSE alto: la pose puede estar mal condicionada. Revisa los puntos resaltados en rojo (agrupados, colineales, o mal ubicados), agrega mas puntos, o -- en modo horizonte -- da un rumbo aproximado mas preciso."
       } else ""
-      sprintf("%s\nRMSE de reproyeccion: %.2f px%s%s", counts_txt, fr$rmse, loc_txt, warn_txt)
+      # "Ambos" silently falls back to whichever single source is actually
+      # ready (e.g. GCPs only, if the horizon hasn't been computed yet) --
+      # make that explicit instead of showing an RMSE that looks combined
+      # but isn't.
+      partial_txt <- ""
+      if (method == "both") {
+        gcp_active <- !is.null(fr$residuals)
+        sky_active <- !is.null(fr$skyline_residuals)
+        if (gcp_active && !sky_active) {
+          partial_txt <- "\n(nota: \"Ambos\" esta usando solo los GCP por ahora -- agrega puntos de horizonte y pulsa \"Calcular horizonte desde el DEM\" para combinarlos)"
+        } else if (sky_active && !gcp_active) {
+          partial_txt <- "\n(nota: \"Ambos\" esta usando solo el horizonte por ahora -- agrega GCP para combinarlos)"
+        }
+      }
+      sprintf("%s\nRMSE de reproyeccion: %.2f px%s%s%s", counts_txt, fr$rmse, loc_txt, warn_txt, partial_txt)
     }
   })
 }
